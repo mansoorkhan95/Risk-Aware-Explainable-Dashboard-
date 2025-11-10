@@ -1,0 +1,357 @@
+# --------------------------------------------------------------
+#  Risk-Aware Explainable IoT Dashboard  (fast-start version)
+# --------------------------------------------------------------
+
+import os, time, json, warnings
+import pandas as pd
+import numpy as np
+warnings.filterwarnings('ignore')
+
+# ---------- optional XAI ----------
+try:
+    import shap
+    SHAP_AVAILABLE = True
+except Exception:
+    SHAP_AVAILABLE = False
+    print("⚠️ SHAP not installed → using zeros")
+
+try:
+    from lime import lime_tabular
+    LIME_AVAILABLE = True
+except Exception:
+    LIME_AVAILABLE = False
+    print("⚠️ LIME not installed → using empty list")
+
+# ---------- scikit-learn ----------
+from sklearn.model_selection import train_test_split
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.metrics import accuracy_score, f1_score, confusion_matrix
+import joblib
+
+# ---------- Dash ----------
+import dash
+from dash import dcc, html, Input, Output, dash_table, State
+import plotly.graph_objects as go
+import plotly.express as px
+
+# ==============================================================  
+#  CONFIG  
+# ==============================================================
+DATA_FILE          = 'bot_iot_data.csv'
+MODEL_FILE         = 'iot_model.pkl'
+EXPLAIN_FILE       = 'iot_explanations.json'
+FEATURE_COLS       = ['pkts','bytes','dur','mean','stddev','sbytes','dbytes','rate']
+TARGET_CATEGORY_COL= 'category'
+SAMPLE_FRACTION    = 0.01          # ✅ only 1% for fast demo
+PRECOMPUTE_XAI     = False         # ✅ compute on demand
+
+# ==============================================================  
+#  GLOBALS  
+# ==============================================================
+GLOBAL_MODEL = None
+GLOBAL_X_TRAIN = None
+GLOBAL_X_TEST  = None
+GLOBAL_EXPLANATION_STORE = {}
+GLOBAL_RISK_REGISTER = None
+
+# ==============================================================  
+#  HELPERS  
+# ==============================================================
+def safe_confusion(y_true, y_pred):
+    try:
+        tn, fp, fn, tp = confusion_matrix(y_true, y_pred, labels=[0,1]).ravel()
+    except Exception:
+        tn = fp = fn = tp = 0
+    return tn, fp, fn, tp
+
+def print_metrics(model, X, y):
+    pred = model.predict(X)
+    acc  = accuracy_score(y, pred)
+    f1   = f1_score(y, pred, pos_label=1, zero_division=0)
+    tn, fp, _, _ = safe_confusion(y, pred)
+    fpr = fp/(fp+tn) if (fp+tn) else 0.0
+    print(f"✅ Test: {len(y)} | Acc: {acc:.4f} | F1: {f1:.4f} | FPR: {fpr:.4f}")
+    return pred
+
+def cvss_score(cat):
+    mapping = {'DDoS':9.5,'DoS':8.8,'Reconnaissance':6.5,'Theft':7.9,'Normal':0.0}
+    return mapping.get(str(cat).strip(), 9.3)
+
+def composite_risk(model, instance, cat):
+    prob = model.predict_proba(instance)[0,1]
+    cvss = cvss_score(cat)
+    return round(min(prob*cvss,10.0),2), round(cvss,1)
+
+def explain_instance(model, X_train, instance, feats):
+    # ----- SHAP -----
+    if SHAP_AVAILABLE:
+        try:
+            expl = shap.TreeExplainer(model)
+            sv   = expl.shap_values(instance)
+            shap_vals = sv[1].flatten() if isinstance(sv,list) else sv.flatten()
+            shap_series = pd.Series(shap_vals[:len(feats)], index=feats).sort_values(ascending=False)
+        except Exception:
+            shap_series = pd.Series([0.0]*len(feats), index=feats)
+    else:
+        shap_series = pd.Series([0.0]*len(feats), index=feats)
+
+    # ----- LIME -----
+    if LIME_AVAILABLE:
+        try:
+            lime_expl = lime_tabular.LimeTabularExplainer(
+                training_data=np.array(X_train),
+                feature_names=feats,
+                class_names=['Normal','Attack'],
+                mode='classification')
+            exp = lime_expl.explain_instance(
+                data_row=instance.iloc[0].values,
+                predict_fn=model.predict_proba,
+                num_features=3)
+            lime_list = exp.as_list()[:3]
+        except Exception:
+            lime_list = []
+    else:
+        lime_list = []
+
+    return shap_series, lime_list
+
+# ==============================================================  
+#  DATA LOADING & MODEL TRAINING  
+# ==============================================================
+def load_and_train():
+    global GLOBAL_MODEL, GLOBAL_X_TRAIN, GLOBAL_X_TEST
+
+    print("📦 Loading data and training model...")
+    start = time.time()
+
+    dtype_dict = {c:'float32' for c in FEATURE_COLS}
+    dtype_dict[TARGET_CATEGORY_COL] = 'category'
+
+    df = pd.read_csv(DATA_FILE, usecols=FEATURE_COLS+[TARGET_CATEGORY_COL],
+                     dtype=dtype_dict, low_memory=False)
+
+    if len(df)>100_000 and SAMPLE_FRACTION<1.0:
+        df = df.sample(frac=SAMPLE_FRACTION, random_state=42).reset_index(drop=True)
+        print(f"Sampled → {len(df):,} rows")
+
+    df['is_attack'] = (df[TARGET_CATEGORY_COL]!='Normal').astype('int8')
+    X = df[FEATURE_COLS].fillna(0)
+    y = df['is_attack']
+
+    X_train, X_test, y_train, y_test = train_test_split(
+        X, y, test_size=0.3, stratify=y, random_state=42)
+
+    model = RandomForestClassifier(n_estimators=20, n_jobs=-1, random_state=42)
+    model.fit(X_train, y_train)
+    print_metrics(model, X_test, y_test)
+
+    GLOBAL_MODEL, GLOBAL_X_TRAIN, GLOBAL_X_TEST = model, X_train, X_test
+
+    print(f"⏱ Training finished in {time.time()-start:.1f}s")
+    return model, X_test, y_test, df
+
+# ==============================================================  
+#  BUILD RISK REGISTER  
+# ==============================================================
+def build_risk_register(model, X_test, y_test, df_full):
+    y_pred = model.predict(X_test)
+    y_prob = model.predict_proba(X_test)[:,1]
+
+    high = X_test.copy()
+    high['pred'] = y_pred
+    high['prob'] = y_prob
+    high = high[high['pred']==1].reset_index()
+    high.rename(columns={'index':'orig_idx'}, inplace=True)
+
+    high = high.merge(
+        df_full[[TARGET_CATEGORY_COL]].reset_index(),
+        left_on='orig_idx',
+        right_on='index',
+        how='left').drop(columns=['index'])
+
+    risks, cvsses = [], []
+    for _, r in high.iterrows():
+        inst = pd.DataFrame([r[FEATURE_COLS]], columns=FEATURE_COLS)
+        ri, cv = composite_risk(model, inst, r[TARGET_CATEGORY_COL])
+        risks.append(ri); cvsses.append(cv)
+
+    high['Risk_Score'] = risks
+    high['CVSS']       = cvsses
+    high['Confidence'] = high['prob'].round(3)
+
+    return high.sort_values('Risk_Score', ascending=False).head(50).reset_index(drop=True)
+
+# ==============================================================  
+#  INITIALIZATION (lazy)  
+# ==============================================================
+def ensure_model_loaded():
+    """Load from disk or train lazily on first call."""
+    global GLOBAL_MODEL, GLOBAL_X_TRAIN, GLOBAL_X_TEST, GLOBAL_RISK_REGISTER, GLOBAL_EXPLANATION_STORE
+
+    if GLOBAL_MODEL is not None:
+        return
+
+    if os.path.exists(MODEL_FILE):
+        print("📂 Loading cached model...")
+        GLOBAL_MODEL, GLOBAL_X_TRAIN, GLOBAL_X_TEST, GLOBAL_RISK_REGISTER = joblib.load(MODEL_FILE)
+    else:
+        model, X_test, y_test, df_full = load_and_train()
+        GLOBAL_RISK_REGISTER = build_risk_register(model, X_test, y_test, df_full)
+        joblib.dump((model, GLOBAL_X_TRAIN, GLOBAL_X_TEST, GLOBAL_RISK_REGISTER), MODEL_FILE)
+        GLOBAL_MODEL = model
+
+    if os.path.exists(EXPLAIN_FILE):
+        with open(EXPLAIN_FILE,'r') as f:
+            GLOBAL_EXPLANATION_STORE = json.load(f)
+    else:
+        GLOBAL_EXPLANATION_STORE = {}
+
+# ==============================================================  
+#  DASH APP  
+# ==============================================================
+app = dash.Dash(__name__)
+
+app.layout = html.Div([
+    html.H1("Risk-Aware Explainable IoT Dashboard", style={'textAlign':'center'}),
+    html.P("Select an incident → instant XAI", style={'textAlign':'center','color':'#666'}),
+
+    html.Button("Load / Refresh Data", id="btn_load", style={'margin':'10px auto','display':'block'}),
+    html.Div(id='loaded_status', style={'textAlign':'center','color':'green'}),
+
+    html.Hr(),
+
+    html.Div(id='table_div'),
+    html.Hr(),
+    dcc.Loading(id="load", type="circle", children=html.Div(id='detail')),
+    html.Div([
+        html.Button("Export JSON", id="exp", style={'margin':'20px auto','display':'block'}),
+        dcc.Download(id="down")
+    ], style={'textAlign':'center'}),
+    dcc.Store(id='store')
+])
+
+# ==============================================================  
+#  CALLBACKS  
+# ==============================================================
+@app.callback(
+    [Output('table_div','children'),
+     Output('store','data'),
+     Output('loaded_status','children')],
+    Input('btn_load','n_clicks'),
+    prevent_initial_call=True
+)
+def load_data(n):
+    ensure_model_loaded()
+
+    tbl_df = GLOBAL_RISK_REGISTER[['orig_idx', TARGET_CATEGORY_COL, 'Risk_Score', 'Confidence']].copy()
+    tbl_df.columns = ['ID','Attack','Risk','Conf']
+
+    risk_table = dash_table.DataTable(
+        id='tbl',
+        columns=[{"name":i,"id":i} for i in tbl_df.columns],
+        data=tbl_df.to_dict('records'),
+        sort_action='native',
+        row_selectable='single',
+        selected_rows=[0],
+        style_header={'backgroundColor':'#1E1E1E','color':'white','fontWeight':'bold'},
+        style_data_conditional=[
+            {'if':{'filter_query':'{Risk}>=8'}, 'backgroundColor':'#FF4136','color':'white'},
+            {'if':{'filter_query':'{Risk}>=5 && {Risk}<8'}, 'backgroundColor':'#FF851B','color':'white'},
+        ],
+        style_table={'maxHeight':'320px','overflowY':'auto','margin':'20px auto'}
+    )
+
+    return risk_table, json.dumps(GLOBAL_EXPLANATION_STORE), "✅ Data ready!"
+
+@app.callback(
+    Output('detail','children'),
+    Input('tbl','selected_rows'),
+    State('tbl','data'),
+    State('store','data'),
+    prevent_initial_call=True
+)
+def show_detail(sel, rows, store_json):
+    ensure_model_loaded()
+    if not sel or not rows:
+        return html.Div("Select a row", style={'textAlign':'center','color':'#888'})
+
+    row   = rows[sel[0]]
+    idx   = str(row['ID'])
+    data  = json.loads(store_json).get(idx, {})
+
+    # --- if not precomputed, compute on demand ---
+    if not data:
+        instance = GLOBAL_X_TEST.loc[[int(idx)]]
+        cat = GLOBAL_RISK_REGISTER.loc[GLOBAL_RISK_REGISTER['orig_idx']==int(idx), TARGET_CATEGORY_COL].iloc[0]
+        shap_s, lime_l = explain_instance(GLOBAL_MODEL, GLOBAL_X_TRAIN, instance, FEATURE_COLS)
+        risk, cvss = composite_risk(GLOBAL_MODEL, instance, cat)
+        conf = float(GLOBAL_MODEL.predict_proba(instance)[0,1])
+        data = {'shap': shap_s.to_json(), 'lime': lime_l,
+                'risk': risk, 'cvss': cvss, 'cat': str(cat), 'conf': conf}
+        GLOBAL_EXPLANATION_STORE[idx] = data
+        with open(EXPLAIN_FILE,'w') as f: json.dump(GLOBAL_EXPLANATION_STORE,f,indent=2)
+
+    shap_s = pd.read_json(data.get('shap','{}'), typ='series')
+    lime_l = data.get('lime',[])
+    risk   = data['risk']
+    cvss   = data['cvss']
+    conf   = data['conf']
+    cat    = data['cat']
+
+    shap_fig = px.bar(
+        x=shap_s.values, y=shap_s.index, orientation='h',
+        title='SHAP Contribution',
+        color=shap_s.values,
+        color_continuous_scale=['red','gray','green'])
+    shap_fig.update_layout(height=300, showlegend=False)
+
+    gauge = go.Figure(go.Indicator(
+        mode="gauge+number", value=risk,
+        title={'text':'Risk Score'},
+        gauge={'axis':{'range':[0,10]},
+               'bar':{'color':'darkred'},
+               'steps':[{'range':[0,5],'color':'lightgreen'},
+                        {'range':[5,8],'color':'orange'},
+                        {'range':[8,10],'color':'red'}]}))
+    gauge.update_layout(height=200)
+
+    lime_txt = " | ".join([f"{x[0]} ({x[1]:+.2f})" for x in lime_l]) if lime_l else "—"
+
+    return html.Div([
+        html.H3(f"Incident {idx} – {cat}", style={'color':'#AA0000'}),
+        html.P(f"Confidence: {conf:.3f} | CVSS: {cvss} | Risk: {risk}/10"),
+        html.Div([
+            dcc.Graph(figure=gauge, style={'width':'35%','display':'inline-block'}),
+            dcc.Graph(figure=shap_fig, style={'width':'65%','display':'inline-block'})
+        ], style={'display':'flex','justifyContent':'center'}),
+        html.Div([html.Strong("LIME: "), html.Span(lime_txt, style={'fontFamily':'monospace'})],
+                 style={'marginTop':'10px','fontSize':'15px'}),
+        html.Ul([
+            html.Li("Inspect high-SHAP features"),
+            html.Li("Validate LIME conditions in logs"),
+            html.Li("Escalate if Risk > 7", style={'fontWeight':'bold'} if risk>7 else {})
+        ])
+    ], style={'background':'#f9f9f9','padding':'20px','borderRadius':'8px','margin':'20px'})
+
+@app.callback(
+    Output("down","data"),
+    Input("exp","n_clicks"),
+    State('tbl','selected_rows'),
+    State('tbl','data'),
+    State('store','data'),
+    prevent_initial_call=True
+)
+def export(n, sel, rows, store_json):
+    if not sel: return None
+    row = rows[sel[0]]
+    idx = str(row['ID'])
+    exp = json.loads(store_json).get(idx,{})
+    report = {**row, **exp}
+    return dict(content=json.dumps(report, indent=2), filename=f"incident_{idx}.json")
+
+# ==============================================================  
+#  RUN  
+# ==============================================================
+if __name__ == '__main__':
+    print("\n🚀 Starting fast dashboard → http://127.0.0.1:8051\n")
+    app.run(debug=False, port=8051)
